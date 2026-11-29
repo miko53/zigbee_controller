@@ -18,6 +18,9 @@
 #include "daemonize.h"
 #include "unused.h"
 #include "webcmd.h"
+#include <termios.h>
+
+#define XBEE_STARTUP_DELAY_US  (1000000) // 1 s after the end of the reset sequence
 
 static int32_t configure(zigbee_obj* zigbee, zigbee_panID* panID, uint16_t scan_channel, bool bWriteData);
 static void read_hardware_data(zigbee_obj* obj);
@@ -109,6 +112,17 @@ int main(int argc, char* argv[])
   openlog("zb_controler", 0, LOG_USER);
   syslog(LOG_INFO, "starting...");
 
+  // Open the serial line BEFORE resetting the XBee: the modem status frame it
+  // sends at startup is then received at the right speed, and can be flushed
+  // (otherwise it may arrive while the line is still being configured and
+  // desynchronize the frame decoding: "Checksum KO").
+  fd = serial_setup(config_ttydevice, baudRate, SERIAL_PARITY_OFF, SERIAL_RTSCTS_OFF, SERIAL_STOPNB_1);
+  if (fd < 0)
+  {
+    syslog(LOG_EMERG, "not possible to configurate serial line '%s'", config_ttydevice);
+    exit(EXIT_FAILURE);
+  }
+
   //first, start by reset the zb component
 #ifdef GPIO_OLD_API
   if (config_gpio_reset == NULL)
@@ -129,12 +143,10 @@ int main(int argc, char* argv[])
   gpio_perform_reset(fd_gpio);
 #endif /* GPIO_OLD_API */
 
-  fd = serial_setup(config_ttydevice, baudRate, SERIAL_PARITY_OFF, SERIAL_RTSCTS_OFF, SERIAL_STOPNB_1);
-  if (fd < 0)
-  {
-    syslog(LOG_EMERG, "not possible to configurate serial line '%s'", config_ttydevice);
-    exit(EXIT_FAILURE);
-  }
+  // Let the XBee finish its startup, then drop what it sent meanwhile
+  // (modem status frame) before the first AT command.
+  usleep(XBEE_STARTUP_DELAY_US);
+  tcflush(fd, TCIOFLUSH);
 
   bool bok = webcmd_init(config_fifo_name);
   if (!bok)
@@ -171,6 +183,9 @@ int main(int argc, char* argv[])
   else
   {
     syslog(LOG_EMERG, "configuration error %s", zigbee_get_indicationError(indicationStatus));
+    // exit with an error so that systemd (Restart=on-failure) restarts the controller
+    closelog();
+    exit(EXIT_FAILURE);
   }
 
   closelog();
