@@ -16,7 +16,7 @@
 #include <string.h>
 #include <errno.h>
 
-#define DEBUG_ON              (1)
+#define DEBUG_ON              (0)
 #define CMD_LINE_SIZE         (1024)
 #define MAIN_LOOP_WAIT_TIME   (60*5) //in s
 #define I2C_ADDRESS           "i2c@76"
