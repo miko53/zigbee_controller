@@ -213,6 +213,49 @@ double bme280_getTemperature(trimmingParameter* trimParam, uint32_t temperatureR
 double bme280_getPressure(trimmingParameter* trimParam, int32_t t_fine, uint32_t pressureRaw);
 double bme280_getHumidity(trimmingParameter* trimParam, int32_t t_fine, uint32_t humidityRaw);
 
+#define BME280_TEMP_MIN       (-40.0)   // operating range of the sensor (degC)
+#define BME280_TEMP_MAX       (85.0)
+#define BME280_PRESS_MIN      (300.0)   // hPa
+#define BME280_PRESS_MAX      (1100.0)
+#define BME280_NVM_WAIT_MAX   (100)     // ms
+#define BME280_READ_ATTEMPTS  (3)
+
+static void bme280_waitNvmCopy(void)
+{
+  uint8_t status = 0x01;
+  struct timespec startupTime = { 0, 2000000 }; // start-up time after reset: 2 ms
+  struct timespec oneMs = { 0, 1000000 };
+
+  nanosleep(&startupTime, NULL);
+  for (uint32_t i = 0; i < BME280_NVM_WAIT_MAX; i++)
+  {
+    if ((i2c_read_register(0xF3, &status, 1) == 1) && ((status & 0x01) == 0))
+    {
+      return;
+    }
+    nanosleep(&oneMs, NULL);
+  }
+  syslog(LOG_WARNING, "NVM copy still in progress after %d ms", BME280_NVM_WAIT_MAX);
+}
+
+// Read a block of registers twice and accept it only if both reads are
+// identical. Up to BME280_READ_ATTEMPTS attempts (each one = two reads).
+static bool bme280_readStable(uint8_t address, uint8_t* data, uint8_t length)
+{
+  uint8_t check[32];
+
+  for (uint32_t attempt = 0; attempt < BME280_READ_ATTEMPTS; attempt++)
+  {
+    if ((i2c_read_register(address, data, length) == length) &&
+        (i2c_read_register(address, check, length) == length) &&
+        (memcmp(data, check, length) == 0))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 void mainLoop(void)
 {
   uint8_t data[24];
@@ -220,20 +263,24 @@ void mainLoop(void)
 
   //reset
   i2c_write_register(0xE0, 0xB6);
+  // After a soft reset the BME280 copies its calibration (NVM) into the
+  // trimming registers (start-up time: 2 ms, status bit 0 "im_update" = 1
+  // during the copy). Reading the trimming parameters during this copy gives
+  // wrong values, kept until the process is restarted (e.g. 171.8 degC).
+  bme280_waitNvmCopy();
 
   r = i2c_read_register(0xD0, data, 1);
-  if ((r != 1) && (data[0] != BME280_ID))
+  if ((r != 1) || (data[0] != BME280_ID))
   {
-    syslog(LOG_EMERG, "ERROR wrong device ID (0x%.2x != 0x%.2x", BME280_ID, data[0]);
-    return;
+    syslog(LOG_EMERG, "ERROR wrong device ID (0x%.2x != 0x%.2x)", BME280_ID, data[0]);
+    exit(EXIT_FAILURE);
   }
 
-  //read trimming parameter
-  r = i2c_read_register(0x88, data, 24);
-  if (r != 24)
+  //read trimming parameter (twice, until two identical reads)
+  if (!bme280_readStable(0x88, data, 24))
   {
     syslog(LOG_EMERG, "ERROR unable to read trimming register");
-    return;
+    exit(EXIT_FAILURE);
   }
 
   trimParam.dig_T1 = ((uint16_t) data[1]) << 8 | data[0];
@@ -250,20 +297,18 @@ void mainLoop(void)
   trimParam.dig_P8 = ((uint16_t) data[21]) << 8 | data[20];
   trimParam.dig_P9 = ((uint16_t) data[23]) << 8 | data[22];
 
-  r = i2c_read_register(0xA1, data, 1);
-  if (r != 1)
+  if (!bme280_readStable(0xA1, data, 1))
   {
     syslog(LOG_EMERG, "ERROR unable to read trimming register");
-    return;
+    exit(EXIT_FAILURE);
   }
 
   trimParam.dig_H1 = data[0];
 
-  r = i2c_read_register(0xE1, data, 7);
-  if (r != 7)
+  if (!bme280_readStable(0xE1, data, 7))
   {
     syslog(LOG_EMERG, "ERROR unable to read trimming register");
-    return;
+    exit(EXIT_FAILURE);
   }
 
   trimParam.dig_H2 = ((uint16_t) data[1]) << 8 | data[0]; //E2 .. E1
@@ -271,6 +316,15 @@ void mainLoop(void)
   trimParam.dig_H4 = (data[3] << 4) | (data[4] & 0x0F); // E4 .. E5
   trimParam.dig_H5 = (data[5] << 4) | ((data[4] & 0xF0) >> 4); // E5 .. E6
   trimParam.dig_H6 = data[6];
+
+  // dig_T1 and dig_P1 are never 0 (nor 0xFFFF) on a programmed device
+  if ((trimParam.dig_T1 == 0) || (trimParam.dig_T1 == 0xFFFF) || (trimParam.dig_P1 == 0) || (trimParam.dig_P1 == 0xFFFF))
+  {
+    syslog(LOG_EMERG, "ERROR invalid trimming parameters (T1 = 0x%.4x, P1 = 0x%.4x)", trimParam.dig_T1, trimParam.dig_P1);
+    exit(EXIT_FAILURE);
+  }
+  syslog(LOG_INFO, "trimming parameters: T1 = %u, T2 = %d, T3 = %d, P1 = %u", trimParam.dig_T1, trimParam.dig_T2,
+         trimParam.dig_T3, trimParam.dig_P1);
 
   if (DEBUG_ON)
   {
@@ -331,6 +385,16 @@ void mainLoop(void)
     pressure = bme280_getPressure(&trimParam, t_fine, pressureRaw);
     humidity = bme280_getHumidity(&trimParam, t_fine, humidityRaw);
 
+    // Out of the sensor range: the compensation is wrong. Exit in error so that
+    // systemd restarts the daemon, which resets the device and reads the
+    // trimming parameters again.
+    if ((temperature < BME280_TEMP_MIN) || (temperature > BME280_TEMP_MAX) ||
+        (pressure < BME280_PRESS_MIN) || (pressure > BME280_PRESS_MAX))
+    {
+      syslog(LOG_EMERG, "ERROR implausible values: temperature = %.1f, pressure = %.2f, restarting", temperature, pressure);
+      exit(EXIT_FAILURE);
+    }
+
     config_altitude = 96.;
     double a = 1 - (config_altitude / 44330.);
     double pressureAtSeaLevel = pressure / pow(a, 5.255);
@@ -353,9 +417,10 @@ double bme280_getTemperature(trimmingParameter* trimParam, uint32_t temperatureR
   int32_t t;
   int32_t t_fine;
 
-  var1 = ((((temperatureRaw >> 3) - ((int32_t) trimParam->dig_T1 << 1))) * ((int32_t) trimParam->dig_T2)) >> 11;
-  var2 = ((((temperatureRaw >> 4) - ((int32_t) trimParam->dig_T1)) * ((temperatureRaw >> 4) - ((
-             int32_t) trimParam->dig_T1))) >> 12 * ((int32_t) trimParam->dig_T3)) >> 14;
+  int32_t adc_T = (int32_t) temperatureRaw;
+  var1 = ((((adc_T >> 3) - ((int32_t) trimParam->dig_T1 << 1))) * ((int32_t) trimParam->dig_T2)) >> 11;
+  var2 = (((((adc_T >> 4) - ((int32_t) trimParam->dig_T1)) * ((adc_T >> 4) - ((int32_t) trimParam->dig_T1))) >> 12) *
+          ((int32_t) trimParam->dig_T3)) >> 14;
 
   t_fine = var1 + var2;
   t = (t_fine * 5 + 128) >> 8;
