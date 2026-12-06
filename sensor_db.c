@@ -9,7 +9,7 @@
 typedef struct
 {
   zigbee_64bDestAddr addr;
-  uint16_t lastFrameID;
+  uint8_t lastFrameID;
 } sensor_db;
 
 static sensor_db* sensor_db_pData;
@@ -42,9 +42,19 @@ bool sensor_db_update(zigbee_64bDestAddr* zbAddr, uint8_t counter)
     newlyAdded = true;
   }
 
-  if ((newlyAdded == false) && (pSensor->lastFrameID == counter))
+  if (newlyAdded == false)
   {
-    isRetry = true;
+    int8_t diff = (int8_t)(counter - pSensor->lastFrameID);
+    if ((diff <= 0) && (diff > -16))
+    {
+      // same counter or oldest frame
+      isRetry = true;
+    }
+    else
+    {
+      //recent frame or long jump -> resync
+      pSensor->lastFrameID = counter;
+    }
   }
   else
   {
